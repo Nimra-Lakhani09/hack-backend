@@ -22,7 +22,23 @@ const io = new Server(server, {
   }
 });
 
-app.use(cors());
+const allowedOrigins = [
+  'https://hack-frontendd.vercel.app', // Aapka live Vercel frontend URL
+  'http://localhost:5173',
+  'http://localhost:3000'
+];
+
+app.use(cors({
+  origin: function (origin, callback) {
+    // Postman ya server-to-server requests ke liye origin undefined ho sakta hai
+    if (!origin || allowedOrigins.indexOf(origin) !== -1) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true
+}));
 app.use(express.json());
 app.set('io', io);
 
