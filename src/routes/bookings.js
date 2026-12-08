@@ -55,6 +55,38 @@ router.get('/', protect, async (req, res, next) => {
   }
 });
 
+// GET /api/bookings/summary (must come BEFORE /:id)
+router.get('/summary', protect, async (req, res, next) => {
+  try {
+    const query = {};
+    if (req.user.role === 'customer') query.customer = req.user._id;
+    else if (req.user.role === 'provider') query.provider = req.user._id;
+
+    const [total, requested, accepted, onTheWay, inProgress, completed, cancelled] =
+      await Promise.all([
+        Booking.countDocuments(query),
+        Booking.countDocuments({ ...query, status: 'requested' }),
+        Booking.countDocuments({ ...query, status: 'accepted' }),
+        Booking.countDocuments({ ...query, status: 'on_the_way' }),
+        Booking.countDocuments({ ...query, status: 'in_progress' }),
+        Booking.countDocuments({ ...query, status: 'completed' }),
+        Booking.countDocuments({ ...query, status: 'cancelled' })
+      ]);
+
+    res.json({
+      total,
+      requested,
+      accepted,
+      on_the_way: onTheWay,
+      in_progress: inProgress,
+      completed,
+      cancelled
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/bookings/:id
 router.get('/:id', protect, async (req, res, next) => {
   try {
