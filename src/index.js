@@ -18,7 +18,7 @@ import notificationsRoutes from './routes/notifications.js';
 import providersRoutes from './routes/providers.js';
 import adminRoutes from './routes/admin.js';
 import aiRoutes from './routes/ai.js';
-// import walletRoutes from './routes/wallet.js'; // Uncomment once models/Wallet.js & models/Transaction.js exist
+import walletRoutes from './routes/wallet.js';
 
 dotenv.config();
 
@@ -53,6 +53,31 @@ app.use(
 app.use(cookieParser());
 app.use(express.json());
 app.set('io', io);
+
+const PORT = process.env.PORT || 5000;
+const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/sahulat';
+
+let cachedDbPromise = null;
+async function ensureDbConnected() {
+  if (mongoose.connection.readyState === 1) return;
+  if (!cachedDbPromise) {
+    cachedDbPromise = mongoose.connect(MONGO_URI).catch((err) => {
+      cachedDbPromise = null;
+      throw err;
+    });
+  }
+  await cachedDbPromise;
+}
+
+// Ensure DB connection on API requests (especially helpful on Vercel serverless)
+app.use('/api', async (req, res, next) => {
+  try {
+    await ensureDbConnected();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
 
 // Socket authentication & room assignment
 io.use((socket, next) => {
@@ -93,7 +118,7 @@ app.use('/api/notifications', notificationsRoutes);
 app.use('/api/providers', providersRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api/ai', aiRoutes);
-// app.use('/api/wallet', walletRoutes);
+app.use('/api/wallet', walletRoutes);
 
 // Services & availability routes
 app.get('/api/services', async (req, res, next) => {
@@ -102,13 +127,18 @@ app.get('/api/services', async (req, res, next) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 12));
 
-    const filter = {};
-    if (category) filter.category = category;
-    if (q) filter.name = { $regex: String(q).trim(), $options: 'i' };
+    const filter = { active: { $ne: false } };
+    if (category && String(category).trim()) {
+      filter.category = String(category).trim();
+    }
+    if (q && String(q).trim()) {
+      const regex = { $regex: String(q).trim(), $options: 'i' };
+      filter.$or = [{ name: regex }, { description: regex }];
+    }
 
     const skip = (page - 1) * limit;
     const [data, total] = await Promise.all([
-      Service.find(filter).populate('provider', 'name city area phone').skip(skip).limit(limit),
+      Service.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
       Service.countDocuments(filter)
     ]);
 
@@ -128,7 +158,7 @@ app.get('/api/services/:id', async (req, res, next) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
       return res.status(400).json({ message: 'Invalid service ID' });
     }
-    const service = await Service.findById(req.params.id).populate('provider', 'name city area phone');
+    const service = await Service.findById(req.params.id);
     if (!service) return res.status(404).json({ message: 'Service not found' });
 
     const profiles = await ProviderProfile.find({
@@ -198,17 +228,18 @@ app.use((err, req, res, next) => {
   });
 });
 
-const PORT = process.env.PORT || 5000;
-const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/sahulat';
-
-mongoose
-  .connect(MONGO_URI)
-  .then(() => {
-    console.log('Connected to MongoDB successfully!');
-    server.listen(PORT, () => {
-      console.log(`Sahulat API & Socket.IO listening on http://localhost:${PORT}`);
+// Only bind a local port when not running as a Vercel serverless function
+if (!process.env.VERCEL) {
+  ensureDbConnected()
+    .then(() => {
+      console.log('Connected to MongoDB successfully!');
+      server.listen(PORT, () => {
+        console.log(`Sahulat API & Socket.IO listening on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start server:', err);
     });
-  })
-  .catch((err) => {
-    console.error('Failed to start server:', err);
-  });
+}
+
+export default app;
