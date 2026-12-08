@@ -1,9 +1,10 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import cors from 'cors';
+import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import http from 'http';
-import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 import { Server } from 'socket.io';
 
 import User from './models/User.js';
@@ -11,136 +12,197 @@ import Service from './models/Service.js';
 import ProviderProfile from './models/ProviderProfile.js';
 import Availability from './models/Availability.js';
 
+import authRoutes from './routes/auth.js';
+import bookingsRoutes from './routes/bookings.js';
+import notificationsRoutes from './routes/notifications.js';
+import providersRoutes from './routes/providers.js';
+import adminRoutes from './routes/admin.js';
+import aiRoutes from './routes/ai.js';
+// import walletRoutes from './routes/wallet.js'; // Uncomment once models/Wallet.js & models/Transaction.js exist
+
 dotenv.config();
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: '*',
-    methods: ['GET', 'POST', 'PUT', 'DELETE']
-  }
-});
 
 const allowedOrigins = [
-  'https://hack-frontendd.vercel.app', // Aapka live Vercel frontend URL
+  'https://hack-frontendd.vercel.app',
   'http://localhost:5173',
   'http://localhost:3000'
 ];
 
-app.use(cors({
-  origin: function (origin, callback) {
-    // Postman ya server-to-server requests ke liye origin undefined ho sakta hai
-    if (!origin || allowedOrigins.indexOf(origin) !== -1) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
-  credentials: true
-}));
+const io = new Server(server, {
+  cors: {
+    origin: allowedOrigins,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+  }
+});
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error('Not allowed by CORS'));
+    },
+    credentials: true
+  })
+);
+app.use(cookieParser());
 app.use(express.json());
 app.set('io', io);
 
-// --- AUTH ROUTES ---
-app.post('/api/auth/register', async (req, res) => {
+// Socket authentication & room assignment
+io.use((socket, next) => {
   try {
-    const { name, email, password, role, phone, city } = req.body;
-    const existing = await User.findOne({ email });
-    if (existing) return res.status(400).json({ message: 'User already exists' });
-    const hashedPassword = await bcrypt.hash(password, 10);
-    const user = await User.create({ name, email, password: hashedPassword, role: role || 'customer', phone, city });
-    res.status(201).json({ message: 'Registered successfully', user });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+    const token =
+      socket.handshake.auth?.token ||
+      socket.handshake.headers?.authorization?.replace(/^Bearer\s+/i, '');
+    if (!token) return next();
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET || 'sahulat_jwt_secret_2026_key'
+    );
+    socket.userId = String(decoded.id);
+    next();
+  } catch {
+    next();
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: 'Invalid email or password' });
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json({ message: 'Invalid email or password' });
-    res.json({ message: 'Login successful', user });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
+io.on('connection', async (socket) => {
+  if (socket.userId) {
+    socket.join(socket.userId);
+    const u = await User.findById(socket.userId).select('role').catch(() => null);
+    if (u?.role === 'admin') socket.join('admin');
   }
+  socket.on('disconnect', () => {});
 });
 
-// --- SERVICES ROUTES ---
-app.get('/api/services', async (req, res) => {
-  try {
-    const { category, q, page = 1, limit = 12 } = req.query;
-    const filter = {};
-    if (category) filter.category = category;
-    if (q) filter.name = { $regex: q, $options: 'i' };
-
-    const skip = (Number(page) - 1) * Number(limit);
-    const data = await Service.find(filter).populate('provider', 'name city phone').skip(skip).limit(Number(limit));
-    const total = await Service.countDocuments(filter);
-
-    res.json({
-      data,
-      page: Number(page),
-      pages: Math.ceil(total / Number(limit)) || 1,
-      total
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get('/api/services/:id', async (req, res) => {
-  try {
-    const service = await Service.findById(req.params.id).populate('provider', 'name city phone');
-    if (!service) return res.status(404).json({ message: 'Service not found' });
-    res.json(service);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// --- PROVIDERS & FLEXIBLE AVAILABILITY ROUTES ---
-app.get('/api/providers/:id/availability', async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { date } = req.query;
-    let availability = await Availability.findOne({ provider: id, date });
-    
-    // Agar specific date ka record na mile to default flexible slots return kar dein
-    if (!availability) {
-      return res.json({
-        provider: id,
-        date: date || new Date().toISOString().split('T')[0],
-        isFullyAvailable: true,
-        slots: [
-          { _id: 'slot-1', startTime: '08:00', endTime: '12:00', isBooked: false },
-          { _id: 'slot-2', startTime: '12:00', endTime: '16:00', isBooked: false },
-          { _id: 'slot-3', startTime: '16:00', endTime: '20:00', isBooked: false },
-          { _id: 'slot-4', startTime: '20:00', endTime: '23:00', isBooked: false }
-        ]
-      });
-    }
-    res.json(availability);
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
+// Health check
 app.get('/', (req, res) => {
   res.json({ message: 'Profix / Sahulat API is running successfully!' });
 });
 
-io.on('connection', (socket) => {
-  socket.on('disconnect', () => {});
+// Mounted routes
+app.use('/api/auth', authRoutes);
+app.use('/api/bookings', bookingsRoutes);
+app.use('/api/notifications', notificationsRoutes);
+app.use('/api/providers', providersRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/ai', aiRoutes);
+// app.use('/api/wallet', walletRoutes);
+
+// Services & availability routes
+app.get('/api/services', async (req, res, next) => {
+  try {
+    const { category, q } = req.query;
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 12));
+
+    const filter = {};
+    if (category) filter.category = category;
+    if (q) filter.name = { $regex: String(q).trim(), $options: 'i' };
+
+    const skip = (page - 1) * limit;
+    const [data, total] = await Promise.all([
+      Service.find(filter).populate('provider', 'name city area phone').skip(skip).limit(limit),
+      Service.countDocuments(filter)
+    ]);
+
+    res.json({
+      data,
+      page,
+      pages: Math.max(1, Math.ceil(total / limit)),
+      total
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/services/:id', async (req, res, next) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid service ID' });
+    }
+    const service = await Service.findById(req.params.id).populate('provider', 'name city area phone');
+    if (!service) return res.status(404).json({ message: 'Service not found' });
+
+    const profiles = await ProviderProfile.find({
+      applicationStatus: 'approved',
+      ...(service.category ? { categories: service.category } : {})
+    }).populate('user', 'name area phone');
+
+    const providers = profiles.map((p) => ({
+      _id: p.user?._id || p._id,
+      profileId: p._id,
+      name: p.user?.name || 'Provider',
+      avgRating: p.avgRating ?? 0,
+      experienceYears: p.experienceYears ?? 0,
+      areas: p.areas || []
+    }));
+
+    res.json({ service, providers });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/providers/:id/availability', async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const date = req.query.date || new Date().toISOString().split('T')[0];
+    const availability = await Availability.findOne({ provider: id, date });
+
+    const rawSlots = availability?.slots?.length
+      ? availability.slots
+      : [
+          { startTime: '08:00', endTime: '12:00', isBooked: false },
+          { startTime: '12:00', endTime: '16:00', isBooked: false },
+          { startTime: '16:00', endTime: '20:00', isBooked: false },
+          { startTime: '20:00', endTime: '23:00', isBooked: false }
+        ];
+
+    const slots = rawSlots.map((s, idx) => ({
+      _id: s._id || `slot-${idx + 1}`,
+      start: s.start || s.startTime,
+      end: s.end || s.endTime,
+      isBooked: Boolean(s.isBooked),
+      available: s.available !== undefined ? Boolean(s.available) : !s.isBooked
+    }));
+
+    res.json({
+      provider: id,
+      date,
+      isFullyAvailable: availability ? Boolean(availability.isFullyAvailable) : true,
+      slots
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// 404 & global error handler
+app.use((req, res) => {
+  res.status(404).json({ message: 'Route not found' });
+});
+
+app.use((err, req, res, next) => {
+  console.error(err);
+  const status = err.statusCode || err.status || (err.name === 'ValidationError' ? 400 : 500);
+  res.status(status).json({
+    message: err.message || 'Internal server error'
+  });
 });
 
 const PORT = process.env.PORT || 5000;
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/sahulat';
 
-mongoose.connect(MONGO_URI)
+mongoose
+  .connect(MONGO_URI)
   .then(() => {
     console.log('Connected to MongoDB successfully!');
     server.listen(PORT, () => {
